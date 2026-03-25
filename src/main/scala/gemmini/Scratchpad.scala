@@ -180,7 +180,8 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
 
   val block_rows = meshRows * tileRows
   val block_cols = meshColumns * tileColumns
-  val spad_w = inputType.getWidth *  block_cols
+  val sp_row_elems = block_rows max block_cols  // number of input-type elements per SP row
+  val spad_w = inputType.getWidth * sp_row_elems
   val acc_w = accType.getWidth * block_cols
 
   val id_node = TLIdentityNode()
@@ -327,9 +328,9 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
     zero_writer.io.req.bits.block_stride := io.dma.read.req.bits.block_stride
     zero_writer.io.req.bits.tag := io.dma.read.req.bits
 
-    val zero_writer_pixel_repeater = Module(new PixelRepeater(inputType, local_addr_t, block_cols, aligned_to, new ScratchpadMemReadRequest(local_addr_t, mvin_scale_t_bits), passthrough = !has_first_layer_optimizations))
+    val zero_writer_pixel_repeater = Module(new PixelRepeater(inputType, local_addr_t, sp_row_elems, aligned_to, new ScratchpadMemReadRequest(local_addr_t, mvin_scale_t_bits), passthrough = !has_first_layer_optimizations))
     zero_writer_pixel_repeater.io.req.valid := zero_writer.io.resp.valid
-    zero_writer_pixel_repeater.io.req.bits.in := 0.U.asTypeOf(Vec(block_cols, inputType))
+    zero_writer_pixel_repeater.io.req.bits.in := 0.U.asTypeOf(Vec(sp_row_elems, inputType))
     zero_writer_pixel_repeater.io.req.bits.laddr := zero_writer.io.resp.bits.laddr
     zero_writer_pixel_repeater.io.req.bits.len := zero_writer.io.resp.bits.tag.cols
     zero_writer_pixel_repeater.io.req.bits.pixel_repeats := zero_writer.io.resp.bits.tag.pixel_repeats
@@ -338,8 +339,10 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
     zero_writer_pixel_repeater.io.req.bits.mask := {
       val n = inputType.getWidth / 8
       val mask = zero_writer.io.resp.bits.mask
-      val expanded = VecInit(mask.flatMap(e => Seq.fill(n)(e)))
-      expanded
+      val expanded = mask.flatMap(e => Seq.fill(n)(e))
+      // Pad to sp_row_elems width for non-square SP rows
+      val target_size = sp_row_elems * n / aligned_to
+      VecInit(expanded.toSeq ++ Seq.fill(target_size - expanded.size)(false.B))
     }
 
     zero_writer.io.resp.ready := zero_writer_pixel_repeater.io.req.ready
@@ -363,7 +366,7 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
 
     val (mvin_scale_in, mvin_scale_out) = VectorScalarMultiplier(
       config.mvin_scale_args,
-      config.inputType, config.meshColumns * config.tileColumns, chiselTypeOf(reader.module.io.resp.bits),
+      config.inputType, sp_row_elems, chiselTypeOf(reader.module.io.resp.bits),
       is_acc = false
     )
     val (mvin_scale_acc_in, mvin_scale_acc_out) = if (mvin_scale_shared) (mvin_scale_in, mvin_scale_out) else (
@@ -384,7 +387,7 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
     mvin_scale_in.bits.last := reader.module.io.resp.bits.last
     mvin_scale_in.bits.tag := reader.module.io.resp.bits
 
-    val mvin_scale_pixel_repeater = Module(new PixelRepeater(inputType, local_addr_t, block_cols, aligned_to, mvin_scale_out.bits.tag.cloneType, passthrough = !has_first_layer_optimizations))
+    val mvin_scale_pixel_repeater = Module(new PixelRepeater(inputType, local_addr_t, sp_row_elems, aligned_to, mvin_scale_out.bits.tag.cloneType, passthrough = !has_first_layer_optimizations))
     mvin_scale_pixel_repeater.io.req.valid := mvin_scale_out.valid
     mvin_scale_pixel_repeater.io.req.bits.in := mvin_scale_out.bits.out
     mvin_scale_pixel_repeater.io.req.bits.mask := mvin_scale_out.bits.tag.mask take mvin_scale_pixel_repeater.io.req.bits.mask.size
@@ -789,6 +792,7 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
             // VecInit(mvin_scale_out.bits.out.map(e => e.withWidthOf(accType))).asTypeOf(acc_row_t),
             VecInit(mvin_scale_pixel_repeater.io.resp.bits.out.map(e => e.withWidthOf(accType))).asTypeOf(acc_row_t),
             mvin_scale_acc_out.bits.out.asTypeOf(acc_row_t))
+          val acc_mask_len = (acc_w / (aligned_to * 8)) max 1
           bio.write.bits.mask :=
             Mux(from_mvin_scale,
               {
@@ -796,9 +800,9 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
                 // val mask = mvin_scale_out.bits.tag.mask take ((spad_w / (aligned_to * 8)) max 1)
                 val mask = mvin_scale_pixel_repeater.io.resp.bits.mask take ((spad_w / (aligned_to * 8)) max 1)
                 val expanded = VecInit(mask.flatMap(e => Seq.fill(n)(e)))
-                expanded
+                VecInit(expanded.take(acc_mask_len))
               },
-              mvin_scale_acc_out.bits.tag.mask)
+              VecInit(mvin_scale_acc_out.bits.tag.mask.take(acc_mask_len)))
 
           when(from_mvin_scale) {
             mvin_scale_pixel_repeater.io.resp.ready := bio.write.ready
@@ -812,7 +816,8 @@ class Scratchpad[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, 
             val n = accType.getWidth / inputType.getWidth
             val mask = zero_writer_pixel_repeater.io.resp.bits.mask
             val expanded = VecInit(mask.flatMap(e => Seq.fill(n)(e)))
-            expanded
+            val acc_mask_len = (acc_w / (aligned_to * 8)) max 1
+            VecInit(expanded.take(acc_mask_len))
           }
 
           zero_writer_pixel_repeater.io.resp.ready := bio.write.ready

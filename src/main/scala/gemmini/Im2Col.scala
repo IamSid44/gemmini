@@ -44,6 +44,7 @@ class Im2Col[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, U, V
   import config._
 
   val block_size = meshRows*tileRows
+  val block_cols = meshColumns*tileColumns
 
   val io = IO(new Bundle {
     val req = Flipped(Decoupled(new Im2ColReadReq(config))) // from ExecuteController
@@ -120,7 +121,8 @@ class Im2Col[T <: Data, U <: Data, V <: Data](config: GemminiArrayConfig[T, U, V
   val modulo_block_done = RegInit(block_done*block_size.U)
   val modulo_block_save = RegInit(block_done*block_size.U)
 
-  io.resp.bits.a_im2col := im2col_data
+  // For non-square: a_im2col is sized to block_cols, truncate im2col_data
+  io.resp.bits.a_im2col := VecInit(im2col_data.take(block_cols))
   io.resp.valid := valid_reg
   io.resp.bits.im2col_end := im2col_fin
   io.resp.bits.im2col_turn := im2col_turn

@@ -42,8 +42,8 @@ class MeshWithDelays[T <: Data: Arithmetic, U <: TagQueueTag with Data]
   val D_TYPE = Vec(meshColumns, Vec(tileColumns, inputType))
   val S_TYPE = Vec(meshColumns, Vec(tileColumns, new PEControl(accType)))
 
-  assert(meshRows*tileRows == meshColumns*tileColumns)
   val block_size = meshRows*tileRows
+  val block_cols = meshColumns*tileColumns
 
   val latency_per_pe = ((tile_latency + 1).toFloat / (tileRows min tileColumns)) max 1.0f
   val max_simultaneous_matmuls = if (n_simultaneous_matmuls == -1) {
@@ -155,9 +155,12 @@ class MeshWithDelays[T <: Data: Arithmetic, U <: TagQueueTag with Data]
   val transposer = Module(new AlwaysOutTransposer(block_size, inputType))
 
   transposer.io.inRow.valid := !pause && (a_is_from_transposer || b_is_from_transposer || d_is_from_transposer)
+  // For non-square: pad b_buf and d_buf to block_size elements for transposer
+  val b_flat_padded = VecInit((b_buf.flatten ++ Seq.fill(block_size - block_cols)(0.S(inputType.getWidth.W).asTypeOf(inputType))).toSeq)
+  val d_flat_padded = VecInit((d_buf.flatten.reverse ++ Seq.fill(block_size - block_cols)(0.S(inputType.getWidth.W).asTypeOf(inputType))).toSeq)
   transposer.io.inRow.bits := MuxCase(VecInit(a_buf.flatten), Seq(
-    b_is_from_transposer -> VecInit(b_buf.flatten),
-    d_is_from_transposer -> VecInit(d_buf.flatten.reverse),
+    b_is_from_transposer -> b_flat_padded,
+    d_is_from_transposer -> d_flat_padded,
   ))
 
   transposer.io.outCol.ready := true.B
@@ -168,9 +171,10 @@ class MeshWithDelays[T <: Data: Arithmetic, U <: TagQueueTag with Data]
 
   // TODO wire only to *_buf here, instead of io.*.bits
   val a_shifter_in = WireInit(Mux(a_is_from_transposer, transposer_out.asTypeOf(A_TYPE), a_buf))
-  val b_shifter_in = WireInit(Mux(b_is_from_transposer, transposer_out.asTypeOf(B_TYPE), b_buf))
+  // For non-square: take only block_cols elements from transposer for B/D
+  val b_shifter_in = WireInit(Mux(b_is_from_transposer, VecInit(transposer_out.take(meshColumns)), b_buf))
   val d_shifter_in = WireInit(Mux(d_is_from_transposer,
-    VecInit(transposer_out.flatten.reverse.grouped(tileRows).map(VecInit(_)).toSeq).asTypeOf(D_TYPE), d_buf))
+    VecInit(transposer_out.take(meshColumns).flatten.reverse.grouped(tileColumns).map(VecInit(_)).toSeq), d_buf))
 
   mesh.io.in_a := shifted(a_shifter_in, leftBanks)
   mesh.io.in_b := shifted(b_shifter_in, upBanks)
